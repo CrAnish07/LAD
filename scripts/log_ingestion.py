@@ -10,6 +10,8 @@ from vectorstore import get_vectorstore
 from text_utils import chunk_text
 
 DEFAULT_LOG_FILE = Path(__file__).resolve().parent.parent / "data" / "sample_logs" / "Apache_2k.log"
+# Sending small batches with a pause between them helps stay within the
+# embedding API's rate limits.
 EMBEDDING_BATCH_SIZE = 50
 EMBEDDING_BATCH_INTERVAL_SECONDS = 31
 MAX_RATE_LIMIT_ATTEMPTS = 5
@@ -17,6 +19,7 @@ MAX_RATE_LIMIT_ATTEMPTS = 5
 
 def _is_rate_limit_error(error):
     """Return whether an embedding error indicates a provider rate limit."""
+    # Match on the error text rather than on a specific SDK exception class.
     message = str(error).lower()
     return any(marker in message for marker in ("429", "resource_exhausted", "quota exceeded", "rate limit"))
 
@@ -24,8 +27,10 @@ def _is_rate_limit_error(error):
 def _retry_delay(error, attempt):
     """Calculate a retry wait, preferring any delay supplied by the provider."""
     match = re.search(r"retry in ([0-9]+(?:\.[0-9]+)?)s", str(error), re.IGNORECASE)
+    # Add a small margin so the retry does not arrive slightly too early.
     if match:
         return float(match.group(1)) + 2
+    # No delay suggested: back off 30s, 60s, 120s... capped at 5 minutes.
     return min(30 * (2 ** (attempt - 1)), 300)
 
 
@@ -38,10 +43,12 @@ def ingest_logs(file_path=DEFAULT_LOG_FILE, collection_name=None):
     with open(file_path, "r", encoding="utf-8") as f:
         raw_logs = f.read()
 
+    # Overlap preserves some context between neighbouring chunks.
     chunks = chunk_text(raw_logs, chunk_size=500, overlap=50)
 
     texts = [chunk.strip() for chunk in chunks if chunk.strip()]
     source = str(Path(file_path).resolve())
+    # "historical" is the tag main.py filters on when retrieving related logs.
     metadata = [{"source": "historical", "file": source} for _ in texts]
     # Stable IDs make reruns after a quota/network failure idempotent: chunks
     # already written are updated in place instead of duplicated.
@@ -57,6 +64,7 @@ def ingest_logs(file_path=DEFAULT_LOG_FILE, collection_name=None):
         batch_metadata = metadata[offset:offset + EMBEDDING_BATCH_SIZE]
         batch_ids = ids[offset:offset + EMBEDDING_BATCH_SIZE]
 
+        # Only wait for the rest of the interval; time already spent counts toward it.
         if last_batch_at is not None:
             elapsed = time.monotonic() - last_batch_at
             wait = EMBEDDING_BATCH_INTERVAL_SECONDS - elapsed
@@ -64,6 +72,8 @@ def ingest_logs(file_path=DEFAULT_LOG_FILE, collection_name=None):
                 print(f"Rate-limit pacing: waiting {wait:.0f}s before the next embedding batch.", flush=True)
                 time.sleep(wait)
 
+        # Retry only rate-limit failures. Other errors, or running out of attempts,
+        # stop the run. The stable IDs above make it safe to run again.
         for attempt in range(1, MAX_RATE_LIMIT_ATTEMPTS + 1):
             try:
                 vector_store.add_texts(
@@ -98,6 +108,8 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     file_path = Path(args.file_path) if args.file_path else DEFAULT_LOG_FILE
+    # In the Docker image the repository sample is absent, so when no path was
+    # given, try the locations where logs are mounted.
     docker_inputs = (
         Path("/var/log/lad/lad.log"),
         Path("/var/log/lad/Apache_2k.log"),

@@ -44,8 +44,10 @@ def main():
     if args.count < 1 or args.burst_size < 1 or args.anomaly_every < 1:
         parser.error("count, burst-size, and anomaly-every must be positive")
 
+    # Use the same "myapp.log" tag as daemon.py so records follow the same path.
     fluent_sender = sender.FluentSender("myapp", host=args.host, port=args.port)
     sources = ["api-gateway.log", "postgresql.log", "worker.log", "auth-service.log", "kernel.log"]
+    # Fixed seed: every run assigns the same source file to each record.
     rng = random.Random(7)
     anomalies = 0
     sent = 0
@@ -53,6 +55,8 @@ def main():
     print(f"Sending {args.count} demo records to Fluentd at {args.host}:{args.port}", flush=True)
     try:
         for index in range(args.count):
+            # Every Nth record is an anomaly. Anomaly messages are cycled by their own
+            # counter so they are used in order.
             is_anomaly = (index + 1) % args.anomaly_every == 0
             pool = ANOMALY_MESSAGES if is_anomaly else NORMAL_MESSAGES
             message = pool[(index // args.anomaly_every if is_anomaly else index) % len(pool)]
@@ -66,6 +70,7 @@ def main():
                 raise RuntimeError(f"Fluentd rejected a record: {error}")
             sent += 1
             anomalies += int(is_anomaly)
+            # Pause between bursts so records arrive in waves, not as one steady stream.
             if sent % args.burst_size == 0 and sent < args.count:
                 print(f"Sent burst {sent // args.burst_size}: {sent} records so far", flush=True)
                 time.sleep(args.burst_gap)
