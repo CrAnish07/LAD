@@ -28,6 +28,7 @@ Return only a JSON object with these keys:
 
 
 def _prompt(inputs):
+    """Build the structured prompt sent to a configured log-analysis model."""
     return f"""LOG ENTRY TO ANALYZE:
 {inputs['query']}
 
@@ -36,6 +37,8 @@ RELATED LOG SNIPPETS:
 """
 
 
+# Every classifier is expected to return JSON text with the keys listed in
+# SYSTEM_INSTRUCTIONS, so main.py can treat all providers the same way.
 def get_analyzers():
     """Return configured model workers as {worker_name: (model_id, callable)}.
 
@@ -45,6 +48,8 @@ def get_analyzers():
     requesty:nvidia/nemotron-3.5-lightning-30b-a3b,
     openrouter:recursive/flint-v1.0:free.
     """
+    # Models saved from the dashboard override ANALYSIS_WORKERS. The worker
+    # pool is built once at startup, so a change takes effect after a restart.
     settings_path = Path(__file__).resolve().parent.parent / "config" / "model_settings.json"
     configured = os.getenv(
         "ANALYSIS_WORKERS",
@@ -61,12 +66,17 @@ def get_analyzers():
         item = item.strip()
         if not item:
             continue
+        # Split at the first colon only: model IDs such as "...:free" contain colons.
         provider, separator, model = item.partition(":")
         if not separator or not model.strip():
             raise ValueError(f"Invalid ANALYSIS_WORKERS entry: {item!r}")
         provider, model = provider.strip().lower(), model.strip()
         worker_name = f"{provider}:{model}"
 
+        # Each branch builds a classify(inputs) function for one provider. SDK retries
+        # are turned off where configurable so main.py controls failover and backoff.
+        # Default arguments (client=client, model=model) freeze this iteration's values;
+        # without them every function would use the last model in the loop.
         if provider == "gemini":
             api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
             if not api_key:
@@ -74,6 +84,7 @@ def get_analyzers():
             client = genai.Client(
                 api_key=api_key,
                 http_options=types.HttpOptions(
+                    # This SDK expects milliseconds.
                     timeout=60_000,
                     retry_options=types.HttpRetryOptions(attempts=1),
                 ),
@@ -85,6 +96,7 @@ def get_analyzers():
                     contents=_prompt(inputs),
                     config=types.GenerateContentConfig(
                         system_instruction=SYSTEM_INSTRUCTIONS,
+                        # Ask Gemini for JSON output directly.
                         response_mime_type="application/json",
                         max_output_tokens=500,
                     ),
@@ -98,6 +110,7 @@ def get_analyzers():
             api_key = os.getenv("GROQ_API_KEY")
             if not api_key:
                 raise RuntimeError("Set GROQ_API_KEY to enable the Groq analysis worker.")
+            # Optional providers import their client library only when configured.
             from groq import Groq
 
             client = Groq(api_key=api_key, timeout=60.0, max_retries=0)
@@ -123,6 +136,9 @@ def get_analyzers():
             api_key = os.getenv("NANOGPT_API_KEY")
             if not api_key:
                 raise RuntimeError("Set NANOGPT_API_KEY to enable the NanoGPT analysis worker.")
+            # NanoGPT, Requesty, OpenRouter and local servers all speak the OpenAI API,
+            # so they differ mainly in base URL and credentials. JSON is requested
+            # in the prompt.
             from openai import OpenAI
 
             client = OpenAI(
@@ -244,6 +260,7 @@ def get_analyzers():
                 raise RuntimeError("Set ANTHROPIC_API_KEY to enable the Anthropic Claude worker.")
             import requests
 
+            # Called over plain HTTP, so no Anthropic SDK is needed.
             def classify_anthropic(inputs, model=model, api_key=api_key):
                 response = requests.post(
                     os.getenv("ANTHROPIC_BASE_URL", "https://api.anthropic.com") + "/v1/messages",
@@ -262,6 +279,7 @@ def get_analyzers():
                     timeout=60,
                 )
                 response.raise_for_status()
+                # The reply is a list of content blocks; keep only the text ones.
                 blocks = response.json().get("content", [])
                 content = "\n".join(block.get("text", "") for block in blocks if block.get("type") == "text")
                 if not content:
@@ -278,6 +296,8 @@ def get_analyzers():
                 )
             import requests
 
+            # Clairic extracts named fields instead of writing an analysis, so this
+            # function converts its answers into the JSON shape used by the other providers.
             def classify_cloudflare(inputs, model=model, account_id=account_id, api_token=api_token):
                 state = inputs.get("state") or inputs["query"]
                 url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}"
@@ -306,11 +326,13 @@ def get_analyzers():
                 )
                 response.raise_for_status()
                 payload = response.json()
+                # The API can report errors in the body even when the HTTP status is OK.
                 if payload.get("success") is False or payload.get("errors"):
                     raise RuntimeError(f"Cloudflare Workers AI error: {payload.get('errors')}")
                 result = payload.get("result", payload)
                 answers = result.get("answers", {})
 
+                # Use the "guess" field when an answer has no "value".
                 def answer_value(name):
                     answer = answers.get(name) or {}
                     return answer.get("value") or answer.get("guess")
@@ -319,11 +341,13 @@ def get_analyzers():
                 error_type = answer_value("error_type")
                 error_code = answer_value("error_code")
                 severity_text = str(severity or "").upper()
+                # Warnings and any extracted error type or code count as anomalies.
                 is_anomaly = bool(
                     severity_text in {"ERROR", "FATAL", "CRITICAL", "PANIC", "ALERT", "EMERGENCY", "WARN", "WARNING"}
                     or error_type
                     or error_code
                 )
+                # Use the weakest field's confidence to stay cautious.
                 confidence_values = [
                     answer.get("confidence")
                     for answer in answers.values()
@@ -335,6 +359,7 @@ def get_analyzers():
                         ("severity", severity), ("error_type", error_type), ("error_code", error_code)
                     ) if value
                 )
+                # Nothing extracted, or low confidence: ask a person to check.
                 needs_review = not extracted or confidence < 0.6
                 return json.dumps({
                     "anomaly_detected": is_anomaly,

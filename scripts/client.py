@@ -1,3 +1,4 @@
+"""Helpers for connecting to Qdrant and creating the log-embedding collection."""
 import os
 from dotenv import load_dotenv, find_dotenv
 from qdrant_client import QdrantClient
@@ -8,6 +9,7 @@ load_dotenv(find_dotenv())
 
 def qdrant_client():
     """Initialize and return a Qdrant client"""
+    # gRPC is preferred, so Qdrant's gRPC port (6334 by default) should be reachable too.
     return QdrantClient(
         os.getenv("QDRANT_HOST", "http://127.0.0.1:6333"),
         api_key=os.getenv("QDRANT_API_KEY"),
@@ -32,9 +34,12 @@ def create_collection(client, collection_name=None):
         return collection_name
 
     # only create if not exists
+    # Embed a throwaway string to learn the model's vector size instead of
+    # hard-coding it. This makes an API call, so it needs a working Google key.
     embeddings = GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-001")
     dims = len(embeddings.embed_query("test"))
 
+    # Cosine distance: a higher search score means a closer match.
     client.create_collection(
         collection_name=collection_name,
         vectors_config=models.VectorParams(

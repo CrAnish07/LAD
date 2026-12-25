@@ -1,6 +1,6 @@
-# TODO: hadle the keyboard interrupt
-# TODO: dedicated comments before every functions
 #!/usr/bin/env python3
+# TODO: handle the keyboard interrupt
+"""Follow configured system log files and forward new records to Fluentd."""
 import yaml
 import os
 import platform
@@ -12,10 +12,13 @@ from pathlib import Path
 from fluent import sender
 
 def load_config(config_path):
+    """Resolve log paths from saved setup settings or the platform-specific YAML configuration."""
     with open(config_path, "r") as f:
         data = yaml.safe_load(f) or {}
 
+    # Choices saved by the dashboard setup page take priority over the YAML file.
     settings_path = Path(__file__).resolve().parent.parent / "config" / "model_settings.json"
+    # A missing or invalid settings file just means we fall back to YAML.
     try:
         saved = json.loads(settings_path.read_text(encoding="utf-8"))
         if saved.get("setup_complete") and saved.get("log_paths"):
@@ -46,6 +49,7 @@ def load_config(config_path):
 def tail_files(file_paths):
     """Open files at their current end and track their inode for rotation checks."""
     handles = {}
+    # A file that cannot be opened here is skipped and not retried later.
     for path in file_paths:
         try:
             fd = open(path, "r", encoding="utf-8", errors="replace")
@@ -59,6 +63,7 @@ def tail_files(file_paths):
     return handles
 
 def follow_logs(config_path):
+    """Watch configured files and forward appended log lines to Fluentd."""
     log_files = load_config(config_path)
     if not log_files:
         print("No log files found in config.")
@@ -68,6 +73,7 @@ def follow_logs(config_path):
     with open(config_path, "r") as f:
         data = yaml.safe_load(f) or {}
     fluentd_config = data.get("fluentd", {})
+    # Records are tagged "myapp.log" (this prefix plus the label passed to emit).
     fluent_sender = sender.FluentSender(
         "myapp",
         host=fluentd_config.get("host", "127.0.0.1"),
@@ -83,14 +89,18 @@ def follow_logs(config_path):
 
     print("Watching logs... (Ctrl+C to exit)", flush=True)
     try:
+        # Poll forever; each pass forwards whatever was appended since the last one.
         while True:
             for path, state in handles.items():
                 fd = state["fd"]
+                # The path can briefly disappear during rotation; check again next pass.
                 try:
                     path_stat = os.stat(path)
                 except FileNotFoundError:
                     continue
 
+                # A new inode means the path now points to a different file (rotation).
+                # A size below our read position means the same file was emptied (truncation).
                 if path_stat.st_ino != state["inode"]:
                     fd.close()
                     fd = open(path, "r", encoding="utf-8", errors="replace")
@@ -105,6 +115,7 @@ def follow_logs(config_path):
                 while line:
                     log_line = line.strip()
                     if log_line:
+                        # Keep the source path so later stages can tell the log files apart.
                         sent = fluent_sender.emit(
                             "log", {"file": path, "message": log_line}
                         )
@@ -116,6 +127,7 @@ def follow_logs(config_path):
                                 file=sys.stderr,
                                 flush=True,
                             )
+                            # Reset so the next failure does not report this stale error.
                             fluent_sender.clear_last_error()
                     line = fd.readline()
             time.sleep(0.25)

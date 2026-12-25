@@ -16,11 +16,15 @@ from rag_chain import get_analyzers
 from log_filter import fingerprint, triage
 
 
+# After rate/quota failures, a log group can be given this many delayed retry
+# rounds; the delay starts at the base value and doubles each round.
 MAX_MODEL_LIMIT_RETRIES = max(0, int(os.getenv("MODEL_LIMIT_RETRIES", "3")))
 MODEL_LIMIT_RETRY_BASE_SECONDS = max(1, int(os.getenv("MODEL_LIMIT_RETRY_BASE_SECONDS", "30")))
 
 
 def _is_model_limit_error(error):
+    """Identify provider responses that indicate a rate, quota, or capacity limit."""
+    # Each provider SDK raises different exception types, so inspect the text.
     message = str(error).lower()
     return any(marker in message for marker in (
         "429", "rate limit", "rate_limit", "quota", "resource_exhausted",
@@ -31,6 +35,7 @@ def _is_model_limit_error(error):
 def parse_classification(response):
     """Decode classifier JSON, including JSON wrapped in Markdown fences."""
     text = str(response).strip()
+    # Some models add code fences even when asked for plain JSON.
     if text.startswith("```"):
         lines = text.splitlines()
         if lines and lines[0].startswith("```"):
@@ -51,10 +56,13 @@ class AnalysisQueue:
         self.worker_names = tuple(worker_names)
         self.pending = deque()
         self.condition = threading.Condition()
+        # Counts submitted groups not yet finished, including ones a worker is handling
+        # now, so it can differ from len(self.pending).
         self.unfinished = 0
         self.stopping = False
 
     def put(self, task, *, new_task=False):
+        """Add a task and optionally count it as a newly submitted job."""
         with self.condition:
             self.pending.append(task)
             if new_task:
@@ -62,50 +70,61 @@ class AnalysisQueue:
             self.condition.notify_all()
 
     def get(self, worker_name):
+        """Wait until this worker can claim an untried, ready task."""
         with self.condition:
             while True:
                 now = time.monotonic()
                 next_ready = None
+                # Take the first queued task this worker has not tried and whose delay has passed.
                 for index, task in enumerate(self.pending):
                     if worker_name not in task["tried"] and task.get("ready_at", 0) <= now:
                         del self.pending[index]
                         return task
+                    # Remember when the earliest delayed task becomes available.
                     if worker_name not in task["tried"]:
                         ready_at = task.get("ready_at", 0)
                         next_ready = ready_at if next_ready is None else min(next_ready, ready_at)
                 if self.stopping and not self.pending:
                     return None
+                # Sleep until that time, or until notified if nothing is scheduled.
                 timeout = max(0, next_ready - now) if next_ready is not None else None
                 self.condition.wait(timeout)
 
     def finish(self):
+        """Mark one submitted analysis task as complete."""
         with self.condition:
             self.unfinished -= 1
             self.condition.notify_all()
 
     def wait_until_empty(self):
+        """Block until every submitted task has completed."""
         with self.condition:
             while self.unfinished:
                 self.condition.wait()
 
     def stop(self):
+        """Tell workers to exit once no tasks are pending."""
         with self.condition:
             self.stopping = True
             self.condition.notify_all()
 
 
 def main():
+    """Tail Fluentd output, group similar lines, and triage or analyze each group."""
     client = qdrant_client()
     collection_name = create_collection(client)
     print(f"Collection created: {collection_name}")
     vector_store = get_vectorstore(client, collection_name)
     analyzers = get_analyzers()
+    # All workers share one queue and run side by side; the order they are
+    # configured in does not make one primary and another a fallback.
     analysis_queue = AnalysisQueue(analyzers)
 
     log_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "daemon", "logs"))
     os.makedirs(log_dir, exist_ok=True)
     dashboard_path = os.path.join(log_dir, "dashboard_events.jsonl")
     append_lock = threading.Lock()
+    # How long matching lines are collected before being handled as one group.
     group_window = max(0.5, float(os.getenv("LOG_GROUP_WINDOW_SECONDS", "5")))
     groups = {}
     log_handles = {}
@@ -113,18 +132,23 @@ def main():
     stop_requested = threading.Event()
 
     def save_event(event, update):
+        """Apply an update to an event and append its new state to the dashboard file."""
         event.update(update)
         # One append per state update. The dashboard collapses updates by event id.
+        # The main thread and worker threads all write to this file.
         with append_lock:
             with open(dashboard_path, "a", encoding="utf-8") as output:
                 output.write(json.dumps(event, ensure_ascii=False) + "\n")
 
     def update_group(events, update):
+        """Give every event in a group the same update."""
         for event in events:
             save_event(event, update)
 
     def worker(worker_name, model, classify):
+        """Analyze queued groups with one model until the queue is stopped."""
         while True:
+            # None is the signal to exit this thread.
             task = analysis_queue.get(worker_name)
             if task is None:
                 return
@@ -157,6 +181,9 @@ def main():
                 print(f"Analysis complete: group {task['group_id']} with {worker_name}.", flush=True)
                 analysis_queue.finish()
             except Exception as exc:
+                # Failure handling, in order: hand off to an untried worker; otherwise
+                # wait and retry after a rate limit; otherwise give up and flag for review.
+                # Once delayed retries are used up, another limit error gives up at once.
                 remaining_workers = set(analyzers) - task["tried"]
                 if remaining_workers and not (
                     _is_model_limit_error(exc)
@@ -174,6 +201,7 @@ def main():
                     analysis_queue.put(task)
                 elif _is_model_limit_error(exc) and task.get("limit_retries", 0) < MAX_MODEL_LIMIT_RETRIES:
                     task["limit_retries"] = task.get("limit_retries", 0) + 1
+                    # Let every worker try again after the delay.
                     task["tried"].clear()
                     wait = MODEL_LIMIT_RETRY_BASE_SECONDS * (2 ** (task["limit_retries"] - 1))
                     task["ready_at"] = time.monotonic() + wait
@@ -191,6 +219,7 @@ def main():
                     print(f"{retry_message} Last error: {exc}", flush=True)
                     analysis_queue.put(task)
                 else:
+                    # Keep the rule-based triage result so the group is not silently lost.
                     update_group(task["events"], {
                         "status": "needs_review",
                         "model": "Rules fallback",
@@ -205,8 +234,10 @@ def main():
                     analysis_queue.finish()
 
     def flush_group(key, group):
+        """Close a group: resolve it with rules or queue it for model analysis."""
         groups.pop(key, None)
         events = group["events"]
+        # Lines in a group have the same fingerprint, so the first one stands for all.
         decision = triage(group["samples"][0])
         common = {
             "group_id": group["group_id"],
@@ -215,6 +246,7 @@ def main():
             "severity": decision["severity"],
             "rule_reason": decision["reason"],
         }
+        # "filter" and "rules" results are final and never reach a model.
         if decision["route"] == "filter":
             update_group(events, {
                 **common,
@@ -241,6 +273,7 @@ def main():
             })
             return
 
+        # Send a few representative lines plus the count, not every repeated line.
         sample_text = "\n".join(f"- {sample}" for sample in group["samples"][:3])
         query = (
             f"Grouped log event ({group['count']} matching occurrences in {group_window:g}s). "
@@ -254,8 +287,11 @@ def main():
                 query, k=3, filter={"source": "historical"}
             )
             context = build_context(matches)
+            # No matches counts as 0, so the first unfamiliar events get stored.
             best_similarity = max((score for _, score in matches), default=0.0)
             if best_similarity < 0.5:
+                # Saved as "historical" so later searches can return it. Only the log text
+                # is stored; the model has not analyzed it yet.
                 vector_store.add_texts(
                     texts=[query],
                     metadatas=[{
@@ -273,6 +309,7 @@ def main():
                     flush=True,
                 )
         except Exception as exc:
+            # Retrieval is optional: analysis continues even if the vector store fails.
             print(f"Context retrieval or learning unavailable for {group['group_id']}: {exc}", flush=True)
         update_group(events, {
             **common,
@@ -291,6 +328,7 @@ def main():
             "inputs": {
                 "query": query,
                 "context": context,
+                # Raw lines without the summary header; used by the Cloudflare extractor.
                 "state": "\n".join(group["samples"][:3]),
             },
             "triage": decision,
@@ -298,7 +336,10 @@ def main():
         }, new_task=True)
 
     def flush_expired_groups(force=False):
+        """Close groups whose time window has ended, or all groups when forced."""
         now = time.monotonic()
+        # The window starts at a group's first line and is not extended by new ones.
+        # Build the list first because flush_group() removes entries from groups.
         expired = [
             (key, group) for key, group in list(groups.items())
             if force or now - group["opened_at"] >= group_window
@@ -318,9 +359,11 @@ def main():
     print("Analysis workers: " + ", ".join(analyzers), flush=True)
 
     def request_stop(_signum, _frame):
+        """SIGTERM: finish reading available output, then shut down."""
         stop_requested.set()
 
     def interrupt_now(_signum, _frame):
+        """SIGINT: stop reading right away; queued analysis still completes."""
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, request_stop)
@@ -331,6 +374,7 @@ def main():
     known_files = set(glob.glob(os.path.join(log_dir, "data.log.*.log")))
     try:
         while True:
+            # Look again on every pass because Fluentd can create new output files.
             for log_file in glob.glob(os.path.join(log_dir, "data.log.*.log")):
                 if log_file not in log_handles:
                     handle = open(log_file, "r", encoding="utf-8")
@@ -349,7 +393,9 @@ def main():
                 while line:
                     line = line.strip()
                     if line:
+                        # Close expired groups first so this line cannot join one of them.
                         flush_expired_groups()
+                        # Fluentd writes JSON records; fall back to the raw text for anything else.
                         record = {}
                         try:
                             record = json.loads(line)
@@ -360,6 +406,7 @@ def main():
                             "file": record.get("file", "unknown") if isinstance(record, dict) else "unknown",
                             "source": "live_log",
                         }
+                        # File name plus read position identifies this line across status updates.
                         event_id = f"{os.path.basename(handle.name)}:{handle.tell()}"
                         event = {
                             "id": event_id,
@@ -371,6 +418,8 @@ def main():
                             "models_tried": [],
                         }
                         save_event(event, {"status": "collecting"})
+                        # Group by source file and message shape, so similar lines from
+                        # different files stay separate.
                         key = (metadata["file"], fingerprint(query))
                         group = groups.get(key)
                         if group is None:
@@ -391,6 +440,7 @@ def main():
 
             flush_expired_groups()
 
+            # Exit only once every followed file has been read to its end.
             if stop_requested.is_set() and all(
                 os.fstat(handle.fileno()).st_size <= handle.tell()
                 for handle in log_handles.values()
@@ -403,6 +453,7 @@ def main():
     finally:
         for handle in log_handles.values():
             handle.close()
+        # Submit partial groups and wait for their analysis before stopping workers.
         flush_expired_groups(force=True)
         analysis_queue.wait_until_empty()
         analysis_queue.stop()
