@@ -1,6 +1,5 @@
-# TODO: hadle the keyboard interrupt
-# TODO: dedicated comments before every functions
 #!/usr/bin/env python3
+"""Follow configured system log files and forward new records to Fluentd."""
 import yaml
 import os
 import platform
@@ -12,6 +11,7 @@ from pathlib import Path
 from fluent import sender
 
 def load_config(config_path):
+    """Resolve log paths from saved setup settings or the platform-specific YAML configuration."""
     with open(config_path, "r") as f:
         data = yaml.safe_load(f) or {}
 
@@ -59,6 +59,7 @@ def tail_files(file_paths):
     return handles
 
 def follow_logs(config_path):
+    """Watch configured files and forward appended log lines to Fluentd."""
     log_files = load_config(config_path)
     if not log_files:
         print("No log files found in config.")

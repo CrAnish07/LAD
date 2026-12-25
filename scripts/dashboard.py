@@ -28,11 +28,13 @@ load_dotenv(ROOT / ".env")
 
 
 def env_key_set(key):
+    """Check whether an environment variable contains a configured, non-placeholder value."""
     value = os.getenv(key, "").strip()
     return bool(value) and not value.lower().startswith("replace_with_")
 
 
 def model_settings():
+    """Load saved model and log-source settings, falling back to environment and YAML configuration."""
     try:
         saved = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
         workers = saved.get("workers") or []
@@ -101,7 +103,9 @@ def read_events():
 
 
 class Handler(BaseHTTPRequestHandler):
+    """Serve dashboard pages and the JSON API used by the frontend."""
     def do_GET(self):
+        """Route dashboard page and read-only API requests."""
         path = urlparse(self.path).path
         if path in ("/dashboard", "/dashboard.html") and not model_settings()["setup_complete"]:
             self.send_response(302)
@@ -156,6 +160,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
+        """Validate and persist model-worker and log-source selections."""
         if urlparse(self.path).path != "/api/models":
             self.send_error(404)
             return
@@ -207,6 +212,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def log_message(self, *_args):
+        """Suppress the default per-request access log."""
         pass
 
 

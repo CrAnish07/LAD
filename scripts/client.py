@@ -1,3 +1,4 @@
+"""Helpers for connecting to Qdrant and creating the log-embedding collection."""
 import os
 from dotenv import load_dotenv, find_dotenv
 from qdrant_client import QdrantClient

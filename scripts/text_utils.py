@@ -1,3 +1,4 @@
+"""Text preparation helpers shared by historical ingestion and retrieval-augmented analysis."""
 import textwrap
 
 def chunk_text(text, chunk_size=500, overlap=50):

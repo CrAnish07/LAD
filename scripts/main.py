@@ -21,6 +21,7 @@ MODEL_LIMIT_RETRY_BASE_SECONDS = max(1, int(os.getenv("MODEL_LIMIT_RETRY_BASE_SE
 
 
 def _is_model_limit_error(error):
+    """Identify provider responses that indicate a rate, quota, or capacity limit."""
     message = str(error).lower()
     return any(marker in message for marker in (
         "429", "rate limit", "rate_limit", "quota", "resource_exhausted",
@@ -55,6 +56,7 @@ class AnalysisQueue:
         self.stopping = False
 
     def put(self, task, *, new_task=False):
+        """Add a task and optionally count it as a newly submitted job."""
         with self.condition:
             self.pending.append(task)
             if new_task:
@@ -62,6 +64,7 @@ class AnalysisQueue:
             self.condition.notify_all()
 
     def get(self, worker_name):
+        """Wait until this worker can claim an untried, ready task."""
         with self.condition:
             while True:
                 now = time.monotonic()
@@ -79,22 +82,26 @@ class AnalysisQueue:
                 self.condition.wait(timeout)
 
     def finish(self):
+        """Mark one submitted analysis task as complete."""
         with self.condition:
             self.unfinished -= 1
             self.condition.notify_all()
 
     def wait_until_empty(self):
+        """Block until every submitted task has completed."""
         with self.condition:
             while self.unfinished:
                 self.condition.wait()
 
     def stop(self):
+        """Wake waiting workers and prevent further queue processing."""
         with self.condition:
             self.stopping = True
             self.condition.notify_all()
 
 
 def main():
+    """Start log ingestion, group repeated events, and coordinate model analysis workers."""
     client = qdrant_client()
     collection_name = create_collection(client)
     print(f"Collection created: {collection_name}")

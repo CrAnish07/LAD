@@ -1,3 +1,4 @@
+"""Load historical log files, split them into chunks, and store their embeddings in Qdrant."""
 # ingest_apache.py
 from pathlib import Path
 import argparse
@@ -15,11 +16,13 @@ MAX_RATE_LIMIT_ATTEMPTS = 5
 
 
 def _is_rate_limit_error(error):
+    """Return whether an embedding error indicates a provider rate limit."""
     message = str(error).lower()
     return any(marker in message for marker in ("429", "resource_exhausted", "quota exceeded", "rate limit"))
 
 
 def _retry_delay(error, attempt):
+    """Calculate a retry wait, preferring any delay supplied by the provider."""
     match = re.search(r"retry in ([0-9]+(?:\.[0-9]+)?)s", str(error), re.IGNORECASE)
     if match:
         return float(match.group(1)) + 2
@@ -27,6 +30,7 @@ def _retry_delay(error, attempt):
 
 
 def ingest_logs(file_path=DEFAULT_LOG_FILE, collection_name=None):
+    """Embed a historical log file and store its chunks with stable IDs."""
     client = qdrant_client()
     collection_name = create_collection(client, collection_name)
     vector_store = get_vectorstore(client, collection_name)

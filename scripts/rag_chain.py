@@ -28,6 +28,7 @@ Return only a JSON object with these keys:
 
 
 def _prompt(inputs):
+    """Build the structured prompt sent to a configured log-analysis model."""
     return f"""LOG ENTRY TO ANALYZE:
 {inputs['query']}
 

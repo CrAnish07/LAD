@@ -1,3 +1,4 @@
+"""Construct the LangChain vector-store adapter used for log similarity search."""
 import os
 from dotenv import load_dotenv,find_dotenv
 from langchain_community.vectorstores import Qdrant

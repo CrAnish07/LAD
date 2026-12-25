@@ -31,6 +31,7 @@ ANOMALY_MESSAGES = [
 
 
 def main():
+    """Send a deterministic mix of normal and anomalous sample records to Fluentd."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--count", type=int, default=48, help="number of log records (default: 48)")
     parser.add_argument("--burst-size", type=int, default=16, help="records in each short burst (default: 16)")
